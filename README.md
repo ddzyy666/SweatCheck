@@ -1,36 +1,35 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# SweatCheck
 
-## Getting Started
+面向健身房用户的 AI 训练周计划生成和打卡网页。
 
-First, run the development server:
+## 技术栈
+
+Next.js 16 / React 19 / TypeScript / Tailwind CSS / shadcn/ui / Zustand / Dexie / Zod / DeepSeek API
+
+## 本地开发
 
 ```bash
+npm install
+cp .env.local.example .env.local
+# 编辑 .env.local 填入 DEEPSEEK_API_KEY 和 INVITE_CODE
 npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+启动后打开 http://localhost:3000 。
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+## 部署
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+部署到 Vercel（Hobby 套餐），通过 GitHub 仓库自动集成。
 
-## Learn More
+## 项目结构
 
-To learn more about Next.js, take a look at the following resources:
+```text
+src/
+├─ app/            # 路由：/（首页）、/new（生成计划）、/calendar（本周训练）、/history（历史计划）
+├─ components/     # 页面外壳、底部导航、邀请码门禁与 shadcn/ui 组件
+└─ lib/            # 状态 store、常量与工具
+```
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+## 免责声明
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
-
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+MVP 阶段，数据只存浏览器本地；换设备或清缓存不同步。
