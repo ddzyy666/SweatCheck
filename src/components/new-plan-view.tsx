@@ -32,6 +32,7 @@ import {
   ToggleGroupItem,
 } from "@/components/ui/toggle-group"
 import { savePlan } from "@/lib/data-hooks"
+import { newId } from "@/lib/ids"
 import {
   AGE_RANGE_OPTIONS,
   DAYS_PER_WEEK_OPTIONS,
@@ -47,11 +48,34 @@ import {
 import { useUIStore } from "@/lib/store"
 import type { Day, PlanInputs } from "@/lib/types"
 import { useMounted } from "@/lib/use-mounted"
-import { planInputsSchema, type GenerateResponse } from "@/lib/validation"
+import {
+  planInputsSchema,
+  type GenerateResponse,
+  type RegenerateDayResponse,
+} from "@/lib/validation"
 
 type Phase = "form" | "generating" | "preview" | "error"
 type ErrorCode = Extract<GenerateResponse, { ok: false }>["error"]
 type PlanFormValues = z.infer<typeof planInputsSchema>
+
+interface DayErrorState {
+  code: ErrorCode
+  message: string
+}
+
+interface EditableExercise {
+  id: string
+  name: string
+  sets: number
+  reps: string
+  restSeconds: number
+  notes?: string
+}
+
+interface EditableDay {
+  focus: string
+  exercises: EditableExercise[]
+}
 
 const ERROR_VIEW: Record<
   ErrorCode,
@@ -81,6 +105,19 @@ const ERROR_VIEW: Record<
 }
 
 const WEEKDAY_LABELS = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
+
+// 同步全局互斥锁：同一事件栈内的连续点击（跨操作也一样）在 React 重新渲染前也能拦住
+let requestInFlight = false
+
+function acquireRequestLock(): boolean {
+  if (requestInFlight) return false
+  requestInFlight = true
+  return true
+}
+
+function releaseRequestLock(): void {
+  requestInFlight = false
+}
 
 function todayString(): string {
   return format(new Date(), "yyyy-MM-dd")
@@ -179,6 +216,15 @@ function NewPlanFlow() {
   } | null>(null)
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState<string | null>(null)
+  const [regenPanelIndex, setRegenPanelIndex] = useState<number | null>(null)
+  const [regenNote, setRegenNote] = useState("")
+  const [regeneratingIndex, setRegeneratingIndex] = useState<number | null>(
+    null
+  )
+  const [dayErrors, setDayErrors] = useState<Record<number, DayErrorState>>({})
+  const [editingIndex, setEditingIndex] = useState<number | null>(null)
+  const [editingDay, setEditingDay] = useState<EditableDay | null>(null)
+  const [editError, setEditError] = useState<string | null>(null)
 
   const today = todayString()
   const form = useForm<PlanFormValues>({
@@ -201,9 +247,16 @@ function NewPlanFlow() {
     useWatch({ control: form.control, name: "limitations" }) ?? ""
 
   const requestPlan = async (input: PlanInputs) => {
+    if (!acquireRequestLock()) return
     setSubmittedInputs(input)
     setSaveError(null)
     setErrorState(null)
+    setRegenPanelIndex(null)
+    setRegenNote("")
+    setDayErrors({})
+    setEditingIndex(null)
+    setEditingDay(null)
+    setEditError(null)
     setPhase("generating")
     try {
       const inviteCode = useUIStore.getState().inviteCode ?? ""
@@ -234,6 +287,8 @@ function NewPlanFlow() {
         message: ERROR_VIEW.llm_error.message,
       })
       setPhase("error")
+    } finally {
+      releaseRequestLock()
     }
   }
 
@@ -263,7 +318,15 @@ function NewPlanFlow() {
   }
 
   const handleConfirm = async () => {
-    if (!submittedInputs || !previewDays || saving) return
+    if (
+      !submittedInputs ||
+      !previewDays ||
+      saving ||
+      regeneratingIndex !== null ||
+      editingIndex !== null ||
+      !acquireRequestLock()
+    )
+      return
     setSaving(true)
     setSaveError(null)
     try {
@@ -272,7 +335,201 @@ function NewPlanFlow() {
     } catch {
       setSaving(false)
       setSaveError("保存失败，请重试")
+    } finally {
+      releaseRequestLock()
     }
+  }
+
+  const clearDayError = (index: number) => {
+    setDayErrors((prev) => {
+      if (!(index in prev)) return prev
+      const next = { ...prev }
+      delete next[index]
+      return next
+    })
+  }
+
+  const handleRegenerateDay = async (index: number) => {
+    if (
+      !submittedInputs ||
+      !previewDays ||
+      regeneratingIndex !== null ||
+      saving ||
+      editingIndex !== null ||
+      !acquireRequestLock()
+    )
+      return
+    const note = regenNote.trim()
+    setRegenPanelIndex(null)
+    setRegenNote("")
+    clearDayError(index)
+    setRegeneratingIndex(index)
+    try {
+      const inviteCode = useUIStore.getState().inviteCode ?? ""
+      const res = await fetch("/api/regenerate-day", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-invite-code": inviteCode,
+        },
+        body: JSON.stringify({
+          inputs: submittedInputs,
+          days: previewDays,
+          dayIndex: index,
+          ...(note ? { note } : {}),
+        }),
+      })
+      const data = (await res.json().catch(() => null)) as
+        | RegenerateDayResponse
+        | null
+      if (res.ok && data?.ok) {
+        const nextDay = data.day
+        setPreviewDays((prev) =>
+          prev ? prev.map((d, i) => (i === index ? nextDay : d)) : prev
+        )
+        return
+      }
+      const code: ErrorCode =
+        data && data.ok === false ? data.error : "llm_error"
+      const view = ERROR_VIEW[code] ?? ERROR_VIEW.llm_error
+      setDayErrors((prev) => ({
+        ...prev,
+        [index]: { code, message: view.message },
+      }))
+    } catch {
+      setDayErrors((prev) => ({
+        ...prev,
+        [index]: {
+          code: "llm_error",
+          message: ERROR_VIEW.llm_error.message,
+        },
+      }))
+    } finally {
+      releaseRequestLock()
+      setRegeneratingIndex(null)
+    }
+  }
+
+  const startEditing = (index: number) => {
+    if (
+      !previewDays ||
+      regeneratingIndex !== null ||
+      saving ||
+      editingIndex !== null
+    )
+      return
+    const day = previewDays[index]
+    setEditingIndex(index)
+    setEditingDay({
+      focus: day.focus,
+      exercises: day.exercises.map((e) => ({ ...e })),
+    })
+    setEditError(null)
+    setRegenPanelIndex(null)
+    clearDayError(index)
+  }
+
+  const cancelEditing = () => {
+    setEditingIndex(null)
+    setEditingDay(null)
+    setEditError(null)
+  }
+
+  const updateEditingExercise = (
+    exIndex: number,
+    patch: Partial<EditableExercise>
+  ) => {
+    setEditingDay((prev) =>
+      prev
+        ? {
+            ...prev,
+            exercises: prev.exercises.map((e, i) =>
+              i === exIndex ? { ...e, ...patch } : e
+            ),
+          }
+        : prev
+    )
+  }
+
+  const removeEditingExercise = (exIndex: number) => {
+    setEditingDay((prev) => {
+      if (!prev || prev.exercises.length <= 1) return prev
+      return {
+        ...prev,
+        exercises: prev.exercises.filter((_, i) => i !== exIndex),
+      }
+    })
+  }
+
+  const addEditingExercise = () => {
+    setEditingDay((prev) =>
+      prev
+        ? {
+            ...prev,
+            exercises: [
+              ...prev.exercises,
+              { id: newId(), name: "新动作", sets: 3, reps: "10", restSeconds: 60 },
+            ],
+          }
+        : prev
+    )
+  }
+
+  const saveEditing = () => {
+    if (editingIndex === null || !editingDay || !previewDays) return
+    const focus = editingDay.focus.trim()
+    if (!focus) {
+      setEditError("请填写当天的训练重点")
+      return
+    }
+    if (focus.length > 40) {
+      setEditError("训练重点不能超过 40 个字")
+      return
+    }
+    if (editingDay.exercises.length === 0) {
+      setEditError("训练日至少保留 1 个动作")
+      return
+    }
+    for (const ex of editingDay.exercises) {
+      if (!ex.name.trim()) {
+        setEditError("动作名称不能为空")
+        return
+      }
+      if (!Number.isInteger(ex.sets) || ex.sets < 1 || ex.sets > 10) {
+        setEditError("组数需为 1-10 的整数")
+        return
+      }
+      if (ex.reps.trim().length === 0 || ex.reps.length > 20) {
+        setEditError("次数不能为空且不超过 20 个字符")
+        return
+      }
+      if (
+        !Number.isInteger(ex.restSeconds) ||
+        ex.restSeconds < 0 ||
+        ex.restSeconds > 600
+      ) {
+        setEditError("休息秒数需为 0-600 的整数")
+        return
+      }
+    }
+    const targetDate = previewDays[editingIndex].date
+    const updated: Day = {
+      date: targetDate,
+      focus,
+      restDay: false,
+      exercises: editingDay.exercises.map((ex) => ({
+        id: ex.id,
+        name: ex.name.trim(),
+        sets: ex.sets,
+        reps: ex.reps.trim(),
+        restSeconds: ex.restSeconds,
+        ...(ex.notes?.trim() ? { notes: ex.notes.trim() } : {}),
+      })),
+    }
+    setPreviewDays((prev) =>
+      prev ? prev.map((d, i) => (i === editingIndex ? updated : d)) : prev
+    )
+    cancelEditing()
   }
 
   if (phase === "generating") {
@@ -330,6 +587,8 @@ function NewPlanFlow() {
   }
 
   if (phase === "preview" && previewDays && submittedInputs) {
+    const footerDisabled =
+      saving || regeneratingIndex !== null || editingIndex !== null
     return (
       <PageShell title="生成训练计划">
         <div className="pb-24">
@@ -338,9 +597,14 @@ function NewPlanFlow() {
             {summarizeInputs(submittedInputs)}
           </p>
           <div className="mt-4 flex flex-col gap-3">
-            {previewDays.map((day) => {
+            {previewDays.map((day, index) => {
               const isRest =
                 day.restDay === true || day.exercises.length === 0
+              const isEditing = editingIndex === index && editingDay !== null
+              const isRegenerating = regeneratingIndex === index
+              const dayError = dayErrors[index]
+              const actionsDisabled =
+                regeneratingIndex !== null || saving || editingIndex !== null
               return (
                 <Card
                   key={day.date}
@@ -349,42 +613,318 @@ function NewPlanFlow() {
                   <CardHeader>
                     <CardTitle className="text-base">
                       {formatDayLabel(day.date)}
-                      <span className="text-muted-foreground">
-                        {" "}
-                        · {day.focus}
-                      </span>
+                      {!isEditing && (
+                        <span className="text-muted-foreground">
+                          {" "}
+                          · {day.focus}
+                        </span>
+                      )}
                     </CardTitle>
                   </CardHeader>
                   <CardContent>
-                    {isRest ? (
+                    {isEditing && editingDay ? (
+                      <div className="flex flex-col gap-3">
+                        <div className="grid gap-1">
+                          <Label
+                            htmlFor={`edit-focus-${index}`}
+                            className="text-xs"
+                          >
+                            训练重点
+                          </Label>
+                          <Input
+                            id={`edit-focus-${index}`}
+                            value={editingDay.focus}
+                            maxLength={40}
+                            onChange={(e) =>
+                              setEditingDay({
+                                ...editingDay,
+                                focus: e.target.value,
+                              })
+                            }
+                          />
+                        </div>
+                        {editingDay.exercises.map((ex, exIndex) => (
+                          <div
+                            key={ex.id}
+                            className="flex flex-col gap-2 rounded-lg border border-border p-3"
+                          >
+                            <div className="flex items-start gap-2">
+                              <div className="grid flex-1 gap-1">
+                                <Label
+                                  htmlFor={`edit-name-${ex.id}`}
+                                  className="text-xs"
+                                >
+                                  动作名称
+                                </Label>
+                                <Input
+                                  id={`edit-name-${ex.id}`}
+                                  value={ex.name}
+                                  maxLength={60}
+                                  onChange={(e) =>
+                                    updateEditingExercise(exIndex, {
+                                      name: e.target.value,
+                                    })
+                                  }
+                                />
+                              </div>
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="sm"
+                                className="mt-5 text-destructive"
+                                disabled={editingDay.exercises.length <= 1}
+                                onClick={() =>
+                                  removeEditingExercise(exIndex)
+                                }
+                              >
+                                删除
+                              </Button>
+                            </div>
+                            <div className="grid grid-cols-3 gap-2">
+                              <div className="grid gap-1">
+                                <Label
+                                  htmlFor={`edit-sets-${ex.id}`}
+                                  className="text-xs"
+                                >
+                                  组数
+                                </Label>
+                                <Input
+                                  id={`edit-sets-${ex.id}`}
+                                  type="number"
+                                  inputMode="numeric"
+                                  min={1}
+                                  max={10}
+                                  value={ex.sets}
+                                  onChange={(e) =>
+                                    updateEditingExercise(exIndex, {
+                                      sets: Number(e.target.value),
+                                    })
+                                  }
+                                />
+                              </div>
+                              <div className="grid gap-1">
+                                <Label
+                                  htmlFor={`edit-reps-${ex.id}`}
+                                  className="text-xs"
+                                >
+                                  次数
+                                </Label>
+                                <Input
+                                  id={`edit-reps-${ex.id}`}
+                                  value={ex.reps}
+                                  maxLength={20}
+                                  onChange={(e) =>
+                                    updateEditingExercise(exIndex, {
+                                      reps: e.target.value,
+                                    })
+                                  }
+                                />
+                              </div>
+                              <div className="grid gap-1">
+                                <Label
+                                  htmlFor={`edit-rest-${ex.id}`}
+                                  className="text-xs"
+                                >
+                                  休息(秒)
+                                </Label>
+                                <Input
+                                  id={`edit-rest-${ex.id}`}
+                                  type="number"
+                                  inputMode="numeric"
+                                  min={0}
+                                  max={600}
+                                  value={ex.restSeconds}
+                                  onChange={(e) =>
+                                    updateEditingExercise(exIndex, {
+                                      restSeconds: Number(e.target.value),
+                                    })
+                                  }
+                                />
+                              </div>
+                            </div>
+                            <div className="grid gap-1">
+                              <Label
+                                htmlFor={`edit-notes-${ex.id}`}
+                                className="text-xs"
+                              >
+                                备注
+                              </Label>
+                              <Input
+                                id={`edit-notes-${ex.id}`}
+                                value={ex.notes ?? ""}
+                                maxLength={200}
+                                onChange={(e) =>
+                                  updateEditingExercise(exIndex, {
+                                    notes: e.target.value,
+                                  })
+                                }
+                              />
+                            </div>
+                          </div>
+                        ))}
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          onClick={addEditingExercise}
+                        >
+                          + 添加动作
+                        </Button>
+                        {editError && (
+                          <p className="text-xs text-destructive">
+                            {editError}
+                          </p>
+                        )}
+                        <div className="flex gap-2">
+                          <Button
+                            type="button"
+                            variant="outline"
+                            className="flex-1"
+                            onClick={cancelEditing}
+                          >
+                            取消
+                          </Button>
+                          <Button
+                            type="button"
+                            className="flex-1"
+                            onClick={saveEditing}
+                          >
+                            保存修改
+                          </Button>
+                        </div>
+                      </div>
+                    ) : isRest ? (
                       <p className="text-center text-sm text-muted-foreground">
                         休息日
                       </p>
+                    ) : isRegenerating ? (
+                      <div className="flex flex-col items-center gap-2 py-4 text-center">
+                        <Loader2
+                          className="size-5 animate-spin text-primary"
+                          aria-hidden="true"
+                        />
+                        <p className="text-xs text-muted-foreground">
+                          正在重新生成这天…
+                        </p>
+                      </div>
                     ) : (
                       <div className="flex flex-col gap-3">
-                        {day.exercises.map((ex) => (
-                          <div
-                            key={ex.id}
-                            className="border-b border-border/50 pb-3 last:border-0 last:pb-0"
-                          >
-                            <div className="flex items-start justify-between gap-2">
-                              <span className="font-semibold">
-                                {ex.name}
-                              </span>
-                              <span className="shrink-0 text-xs text-muted-foreground">
-                                {ex.sets}组 × {ex.reps}
-                              </span>
-                            </div>
-                            <p className="mt-1 text-xs text-muted-foreground">
-                              休息{ex.restSeconds}秒
-                            </p>
-                            {ex.notes && (
+                        <div className="flex flex-col gap-3">
+                          {day.exercises.map((ex) => (
+                            <div
+                              key={ex.id}
+                              className="border-b border-border/50 pb-3 last:border-0 last:pb-0"
+                            >
+                              <div className="flex items-start justify-between gap-2">
+                                <span className="font-semibold">
+                                  {ex.name}
+                                </span>
+                                <span className="shrink-0 text-xs text-muted-foreground">
+                                  {ex.sets}组 × {ex.reps}
+                                </span>
+                              </div>
                               <p className="mt-1 text-xs text-muted-foreground">
-                                {ex.notes}
+                                休息{ex.restSeconds}秒
                               </p>
+                              {ex.notes && (
+                                <p className="mt-1 text-xs text-muted-foreground">
+                                  {ex.notes}
+                                </p>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                        {dayError && (
+                          <div className="rounded-md border border-destructive/40 bg-destructive/10 p-2 text-xs text-destructive">
+                            <p>{dayError.message}</p>
+                            {dayError.code === "invalid_code" && (
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="outline"
+                                className="mt-2"
+                                onClick={() => {
+                                  useUIStore.getState().clearInviteCode()
+                                  window.location.reload()
+                                }}
+                              >
+                                重新进入
+                              </Button>
                             )}
                           </div>
-                        ))}
+                        )}
+                        {regenPanelIndex === index && (
+                          <div className="flex flex-col gap-2 rounded-lg border border-border p-3">
+                            <Label
+                              htmlFor={`regen-note-${index}`}
+                              className="text-xs"
+                            >
+                              重新生成原因（可选）
+                            </Label>
+                            <Input
+                              id={`regen-note-${index}`}
+                              value={regenNote}
+                              maxLength={100}
+                              placeholder="可选:说说想怎么改,如器械被占"
+                              onChange={(e) => setRegenNote(e.target.value)}
+                            />
+                            <div className="flex gap-2">
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                className="flex-1"
+                                onClick={() => {
+                                  setRegenPanelIndex(null)
+                                  setRegenNote("")
+                                }}
+                              >
+                                取消
+                              </Button>
+                              <Button
+                                type="button"
+                                size="sm"
+                                className="flex-1"
+                                disabled={actionsDisabled}
+                                onClick={() => {
+                                  void handleRegenerateDay(index)
+                                }}
+                              >
+                                确认重新生成
+                              </Button>
+                            </div>
+                          </div>
+                        )}
+                        <div className="flex gap-2">
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            className="flex-1"
+                            disabled={actionsDisabled}
+                            onClick={() => {
+                              if (regenPanelIndex === index) {
+                                setRegenPanelIndex(null)
+                                setRegenNote("")
+                              } else {
+                                setRegenPanelIndex(index)
+                                setRegenNote("")
+                              }
+                            }}
+                          >
+                            重新生成这天
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            className="flex-1"
+                            disabled={actionsDisabled}
+                            onClick={() => startEditing(index)}
+                          >
+                            编辑这天
+                          </Button>
+                        </div>
                       </div>
                     )}
                   </CardContent>
@@ -402,7 +942,7 @@ function NewPlanFlow() {
           <Button
             variant="outline"
             className="flex-1"
-            disabled={saving}
+            disabled={footerDisabled}
             onClick={() => {
               if (submittedInputs) void requestPlan(submittedInputs)
             }}
@@ -411,7 +951,7 @@ function NewPlanFlow() {
           </Button>
           <Button
             className="flex-1"
-            disabled={saving}
+            disabled={footerDisabled}
             onClick={() => {
               void handleConfirm()
             }}
@@ -642,7 +1182,7 @@ function NewPlanFlow() {
             type="submit"
             size="lg"
             className="w-full"
-            disabled={isSubmitting}
+            disabled={isSubmitting || phase !== "form"}
           >
             生成训练计划
           </Button>

@@ -25,3 +25,70 @@ export function buildUserMessage(inputs: unknown): string {
   // 直接把 inputs JSON 作为 user message，让模型把它当数据读
   return `用户 PlanInputs：\n\`\`\`json\n${JSON.stringify(inputs, null, 2)}\n\`\`\``
 }
+
+export const REGEN_DAY_SYSTEM_PROMPT = `你是一名有多年带教经验的健身私教。用户已经有一周（7 天）训练计划，现在只需要为其中指定的某一天重新生成训练内容。
+
+## 任务
+只为指定的某一天重新生成训练内容，只返回一个 JSON 对象：{ "day": { "date": "YYYY-MM-DD", "focus": "本日训练重点（中文，≤20 字）", "exercises": [...] } }，不要任何解释文字、不要 Markdown 代码块、不要前后缀。
+
+## 硬性要求
+1. 只返回 { "day": { date, focus, exercises:[...] } }，day.date 必须等于输入里的 targetDate
+2. 这一天必须是训练日（exercises 非空数组），不允许返回休息日
+3. 每个 exercise 包含 name（中文动作名）、sets（1-10 整数）、reps（字符串，如 "8-12"、"10"）、restSeconds（休息秒数 0-600 整数）、notes（可选训练提示，≤200 字）
+4. 只生成这一天，不要输出其他日期
+5. 遵守原 inputs 的目标、时长、器械、经验、limitations 规则：
+   - 时长：每个动作粗略按 4~6 分钟估算，动作总数不超过 sessionMinutes / 5
+   - 目标：hypertrophy 以 8-12 reps、60-90s 休息为主；fat_loss 增加循环或减少休息（45-60s）；strength 以 3-6 reps、120-180s 休息为主
+   - 经验（在不超出上述时长上限的前提下）：novice 以 4-5 个动作/日为起点、器械和复合为主；advanced 可以 6-8 个动作/日，前提是单次时长允许
+   - 若 inputs.limitations 提到受伤或限制，避开相关直接刺激动作并在该动作的 notes 里给出替代说明
+   - focusMuscles 可作为重点关照，但不要牺牲均衡；复合动作排在孤立动作前
+6. 参考输入里的 weekOverview（其他天的 focus 与是否训练日）及相邻训练日 focus，尽量不与相邻训练日重复同一主要肌群
+7. 若输入里提供了 note（用户备注），优先满足 note 的诉求（如换器械、换动作、换练法）`
+
+export interface RegenerateDayContextDay {
+  date: string
+  focus: string
+  restDay?: boolean
+  exercises: Array<{
+    name: string
+    sets: number
+    reps: string
+    restSeconds: number
+    notes?: string
+  }>
+}
+
+export function buildRegenerateDayUserMessage(args: {
+  inputs: unknown
+  days: RegenerateDayContextDay[]
+  dayIndex: number
+  note?: string
+}): string {
+  const { inputs, days, dayIndex } = args
+  const target = days[dayIndex]
+  const note = args.note?.trim()
+  // 只传 7 天概览 + 目标日当前动作，避免整周动作细节浪费 token
+  const payload = {
+    inputs,
+    weekOverview: days.map((d, index) => ({
+      index,
+      date: d.date,
+      focus: d.focus,
+      isTrainingDay: !d.restDay && d.exercises.length > 0,
+    })),
+    dayIndex,
+    targetDate: target.date,
+    targetDayCurrent: {
+      focus: target.focus,
+      exercises: target.exercises.map((e) => ({
+        name: e.name,
+        sets: e.sets,
+        reps: e.reps,
+        restSeconds: e.restSeconds,
+        ...(e.notes ? { notes: e.notes } : {}),
+      })),
+    },
+    ...(note ? { note } : {}),
+  }
+  return `请根据以下 JSON 数据重新生成指定的一天：\n\`\`\`json\n${JSON.stringify(payload, null, 2)}\n\`\`\``
+}

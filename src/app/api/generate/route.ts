@@ -53,8 +53,9 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   }
   const parsed = generateRequestSchema.safeParse(bodyJson)
   if (!parsed.success) {
+    console.error({ scope: "generate", kind: "bad_input" })
     return json(
-      { ok: false, error: "bad_input", message: parsed.error.message.slice(0, 500) },
+      { ok: false, error: "bad_input", message: "表单填写有误" },
       400
     )
   }

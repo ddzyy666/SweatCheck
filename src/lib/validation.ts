@@ -69,39 +69,60 @@ export const llmPlanSchema = z.object({
   days: z.array(llmDaySchema).length(7),
 })
 
+// 单日重新生成请求：days 里 exercise 带 id（已生成过的计划）
+export const regenerateDayRequestSchema = z.object({
+  inputs: planInputsSchema,
+  days: z
+    .array(
+      llmDaySchema.extend({
+        exercises: z.array(llmExerciseSchema.extend({ id: z.string() })),
+      })
+    )
+    .length(7),
+  dayIndex: z.number().int().min(0).max(6),
+  note: z.string().max(100).optional(),
+})
+
 export type LLMExercise = z.infer<typeof llmExerciseSchema>
 export type LLMDay = z.infer<typeof llmDaySchema>
 export type LLMPlan = z.infer<typeof llmPlanSchema>
 
 // === 3) API 返回给客户端的最终 shape（含服务端加的 exercise id）===
+export type ApiExercise = {
+  id: string
+  name: string
+  sets: number
+  reps: string
+  restSeconds: number
+  notes?: string
+}
+
+export type ApiDay = {
+  date: string
+  focus: string
+  restDay?: boolean
+  exercises: ApiExercise[]
+}
+
+export type GenerateErrorResponse = {
+  ok: false
+  error:
+    | "config"
+    | "invalid_code"
+    | "rate_limit"
+    | "bad_input"
+    | "too_long"
+    | "llm_error"
+    | "llm_timeout"
+    | "llm_bad_json"
+    | "zod"
+  message: string
+}
+
 export type GenerateResponse =
-  | {
-      ok: true
-      days: Array<{
-        date: string
-        focus: string
-        restDay?: boolean
-        exercises: Array<{
-          id: string
-          name: string
-          sets: number
-          reps: string
-          restSeconds: number
-          notes?: string
-        }>
-      }>
-    }
-  | {
-      ok: false
-      error:
-        | "config"
-        | "invalid_code"
-        | "rate_limit"
-        | "bad_input"
-        | "too_long"
-        | "llm_error"
-        | "llm_timeout"
-        | "llm_bad_json"
-        | "zod"
-      message: string
-    }
+  | { ok: true; days: ApiDay[] }
+  | GenerateErrorResponse
+
+export type RegenerateDayResponse =
+  | { ok: true; day: ApiDay }
+  | GenerateErrorResponse
