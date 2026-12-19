@@ -107,6 +107,47 @@ export async function upsertCheckIn(ci: CheckIn): Promise<void> {
   await db.checkIns.put(ci)
 }
 
+// 事务内按复合键读最新值，只改传入的字段，保留 done/completedAt 和未传字段
+// 约定：fields 里"出现的 key"才处理；值为 undefined / 空串 / NaN 表示清除该字段
+export async function updateCheckInFields(
+  planId: string,
+  date: string,
+  exerciseId: string,
+  fields: Partial<Pick<CheckIn, "actualWeight" | "actualReps" | "note">>
+): Promise<void> {
+  await db.transaction("rw", db.checkIns, async () => {
+    const current = await db.checkIns.get([planId, date, exerciseId])
+    const merged: CheckIn = current
+      ? { ...current }
+      : { planId, date, exerciseId, done: false }
+    if ("actualWeight" in fields) {
+      const v = fields.actualWeight
+      if (v === undefined || Number.isNaN(v)) {
+        delete merged.actualWeight
+      } else {
+        merged.actualWeight = v
+      }
+    }
+    if ("actualReps" in fields) {
+      const v = fields.actualReps
+      if (v === undefined || v === "") {
+        delete merged.actualReps
+      } else {
+        merged.actualReps = v
+      }
+    }
+    if ("note" in fields) {
+      const v = fields.note
+      if (v === undefined || v === "") {
+        delete merged.note
+      } else {
+        merged.note = v
+      }
+    }
+    await db.checkIns.put(merged)
+  })
+}
+
 // 切换 done 状态，自动维护 completedAt
 export async function toggleCheckInDone(
   planId: string,
