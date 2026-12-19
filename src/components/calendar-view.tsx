@@ -14,11 +14,8 @@ import { Button } from "@/components/ui/button"
 import { Card, CardContent } from "@/components/ui/card"
 import { useActivePlan, useDayCheckIns } from "@/lib/data-hooks"
 import { db } from "@/lib/db"
+import { isPlanExpired, localTodayString } from "@/lib/date"
 import { useMounted } from "@/lib/use-mounted"
-
-function todayString(): string {
-  return format(new Date(), "yyyy-MM-dd")
-}
 
 function formatDayHeading(dateStr: string): string {
   return format(parseISO(dateStr), "M月d日 EEE", { locale: zhCN })
@@ -36,7 +33,7 @@ export function CalendarView() {
 
 function CalendarContent() {
   const plan = useActivePlan()
-  const today = todayString()
+  const today = localTodayString()
   const [pickedDate, setPickedDate] = useState<string | null>(null)
 
   const defaultDate = plan
@@ -101,6 +98,7 @@ function CalendarContent() {
 
   const selectedDay =
     plan.days.find((d) => d.date === selectedDate) ?? plan.days[0]
+  const expired = isPlanExpired(plan.inputs.startDate, today)
   const total = selectedDay.exercises.length
   const doneCount = selectedDay.exercises.filter(
     (ex) => checkIns.get(ex.id)?.done === true
@@ -111,6 +109,19 @@ function CalendarContent() {
   return (
     <PageShell title="本周训练">
       <div className="flex flex-col gap-4">
+        {expired && (
+          <div
+            role="status"
+            className="flex flex-col gap-2 rounded-xl border border-primary/50 bg-primary/10 p-3"
+          >
+            <p className="text-sm font-medium">
+              本周计划已到期，生成下周计划？
+            </p>
+            <Button asChild size="sm" className="w-full">
+              <Link href="/new">生成下周计划</Link>
+            </Button>
+          </div>
+        )}
         <DayStrip
           days={plan.days}
           selectedDate={selectedDay.date}

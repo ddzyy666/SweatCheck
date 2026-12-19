@@ -1,5 +1,7 @@
 import { z } from "zod"
 
+import { isValidDateString } from "./date"
+
 // === 1) 客户端输入（body）===
 export const planInputsSchema = z.object({
   gender: z.enum(["male", "female", "other"]),
@@ -37,10 +39,7 @@ export const planInputsSchema = z.object({
       message: "startDate 格式必须是 YYYY-MM-DD",
     })
     .refine(
-      (s) => {
-        const d = new Date(`${s}T00:00:00Z`)
-        return !Number.isNaN(d.getTime()) && d.toISOString().startsWith(s)
-      },
+      (s) => isValidDateString(s),
       { message: "startDate 不是一个真实存在的日期" }
     ),
 })
